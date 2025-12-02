@@ -1,0 +1,53 @@
+# Git Credentials
+setup_git_credentials.sh
+
+# Secrets - NEVER commit
+secrets.yaml
+secrets.*.yaml
+
+# Git credential file (contains token)
+.git/config
+
+# ESPHome
+.esphome/
+*.bin
+*.elf
+*.map
+
+# Build artifacts
+build/
+*.o
+*.d
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+ENV/
+
+# Logs
+*.log
+
+# Backups
+*.bak
+*.backup
+*~
+
+# Temporary files
+*.tmp
+.temp/

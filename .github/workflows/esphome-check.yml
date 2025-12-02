@@ -1,0 +1,49 @@
+name: ESPHome Build Check
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  esphome-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      
+      - name: Install ESPHome
+        run: |
+          pip install esphome
+          esphome version
+      
+      - name: Create dummy secrets.yaml
+        run: |
+          cat > esphome/secrets.yaml << EOF
+          wifi_ssid: "dummy"
+          wifi_password: "dummy"
+          api_encryption_key: "dummykey123456789012345678901234567890123="
+          ota_password: "dummy"
+          mqtt_host: "192.168.1.1"
+          mqtt_port: "1883"
+          mqtt_user: "dummy"
+          mqtt_password: "dummy"
+          dogstatsd_host: "192.168.1.1"
+          dogstatsd_port: "8125"
+          EOF
+      
+      - name: Validate ESPHome Config
+        run: |
+          cd esphome
+          esphome config esp32_environmental_plus.yaml
+      
+      - name: Compile Firmware
+        run: |
+          cd esphome
+          esphome compile esp32_environmental_plus.yaml
+

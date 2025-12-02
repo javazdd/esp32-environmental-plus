@@ -88,6 +88,35 @@ const unsigned long REBOOT_NO_TELEMETRY_MS = 5UL * 60UL * 1000UL; // 5 minutes
 uint8_t I2C_SDA = 21;
 uint8_t I2C_SCL = 22;
 
+// -------- Pulse (OpenEnergy) input --------
+#ifndef PULSE_PIN
+#define PULSE_PIN 25            // safe ADC-capable GPIO; wire sensor TTL Data here
+#endif
+#ifndef PULSES_PER_KWH
+#define PULSES_PER_KWH 1000UL   // meter constant; change to your meter
+#endif
+#ifndef PULSE_DEBOUNCE_MS
+#define PULSE_DEBOUNCE_MS 30UL  // ignore pulses closer than this
+#endif
+
+// Keep cumulative pulses across reboots
+RTC_DATA_ATTR uint64_t TOTAL_PULSES = 0;
+volatile uint32_t sessionPulseCount = 0;
+volatile unsigned long lastPulseMs = 0;
+volatile unsigned long lastIntervalMs = 0;   // ms between last two pulses
+
+void IRAM_ATTR onPulse() {
+  unsigned long now = millis();
+  if (now - lastPulseMs >= PULSE_DEBOUNCE_MS) {
+    if (lastPulseMs != 0) {
+      lastIntervalMs = now - lastPulseMs;
+    }
+    lastPulseMs = now;
+    sessionPulseCount++;
+    TOTAL_PULSES++;
+  }
+}
+
 static void printDivider() { Serial.println("----------------------------------------"); }
 
 static bool i2cAddressResponds(uint8_t addr) {
@@ -392,8 +421,9 @@ bool initSensors() {
 }
 
 // Compose DogStatsD tags per requirement
-String buildTags(const char* sensorName, const char* unit) {
-  String tags = String("env:prod,location:gym,sensor:") + sensorName + ",service:ambient,source:" + DEVICE_NAME + ",system:environmental,unit:" + unit + ",version:1.0";
+// service should be "ambient" for I2C sensors and "energy" for pulse
+String buildTags(const char* sensorName, const char* unit, const char* service = "ambient") {
+  String tags = String("env:prod,location:outside,sensor:") + sensorName + ",service:" + service + ",source:" + DEVICE_NAME + ",system:environmental,unit:" + unit + ",version:1.0";
   return tags;
 }
 
@@ -457,22 +487,49 @@ void publishTelemetry() {
     anyMqttOk |= mqttClient.publish(topic, buf, true);
   }
 
+  // Pulse metrics (if configured)
+  {
+    // instantaneous power estimate from last interval (W) and cumulative kWh
+    float instW = NAN;
+    if (lastIntervalMs > 0) {
+      // pulses per hour = 3600000 / lastIntervalMs; kWh/h = pulses/hour / PULSES_PER_KWH → kW
+      instW = (3600000.0f / (float)lastIntervalMs) * (1000.0f / (float)PULSES_PER_KWH);
+    }
+    double kwh = (double)TOTAL_PULSES / (double)PULSES_PER_KWH;
+
+    // MQTT
+    char topic[128];
+    snprintf(topic, sizeof(topic), "/%s/pulses_total", DEVICE_NAME.c_str());
+    dtostrf((double)TOTAL_PULSES, 0, 0, buf); anyMqttOk |= mqttClient.publish(topic, buf, true);
+    snprintf(topic, sizeof(topic), "/%s/energy_kwh", DEVICE_NAME.c_str());
+    dtostrf(kwh, 0, 3, buf); anyMqttOk |= mqttClient.publish(topic, buf, true);
+    if (!isnan(instW)) {
+      snprintf(topic, sizeof(topic), "/%s/power_w", DEVICE_NAME.c_str());
+      dtostrf(instW, 0, 1, buf); anyMqttOk |= mqttClient.publish(topic, buf, true);
+    }
+
+    // DogStatsD (service: energy)
+    sendDogStatsDGauge("iot.pulses_total", (float)TOTAL_PULSES, buildTags("pulse", "count", "energy").c_str());
+    sendDogStatsDGauge("iot.energy_kwh", (float)kwh, buildTags("pulse", "kwh", "energy").c_str());
+    if (!isnan(instW)) sendDogStatsDGauge("iot.power_w", instW, buildTags("pulse", "W", "energy").c_str());
+  }
+
   // DogStatsD metrics with iot.* namespace and required tags
   if (!isnan(temperatureF)) {
-    String tags = buildTags(hdc1080_ok ? "hdc1080" : (si7021_ok ? "si7021" : "unknown"), "degrees");
+    String tags = buildTags(hdc1080_ok ? "hdc1080" : (si7021_ok ? "si7021" : "unknown"), "degrees", "ambient");
     sendDogStatsDGauge("iot.temperature", temperatureF, tags.c_str());
   }
   if (!isnan(humidity)) {
-    String tags = buildTags(hdc1080_ok ? "hdc1080" : (si7021_ok ? "si7021" : "unknown"), "%");
+    String tags = buildTags(hdc1080_ok ? "hdc1080" : (si7021_ok ? "si7021" : "unknown"), "%", "ambient");
     sendDogStatsDGauge("iot.humidity", humidity, tags.c_str());
   }
   if (!isnan(lux)) {
-    String tags = buildTags(veml6040_ok ? "veml6040" : (uv6075_ok ? "veml6075" : "unknown"), "lumens");
+    String tags = buildTags(veml6040_ok ? "veml6040" : (uv6075_ok ? "veml6075" : "unknown"), "lumens", "ambient");
     sendDogStatsDGauge("iot.lux", lux, tags.c_str());
   }
 
   // Heartbeats to DogStatsD
-  sendDogStatsDGauge("iot.uptime_s", millis() / 1000.0f, buildTags("system", "seconds").c_str());
+  sendDogStatsDGauge("iot.uptime_s", millis() / 1000.0f, buildTags("system", "seconds", "ambient").c_str());
   // Update last publish success timestamp
   if (anyMqttOk) {
     lastPublishOkMs = millis();
@@ -501,6 +558,10 @@ void setup() {
   connectWiFi();
   statsdUdp.begin(0);
   initSensors();
+
+  // Pulse input setup
+  pinMode(PULSE_PIN, INPUT_PULLUP);           // use internal pull-up; external pull-up to 3.3V also OK
+  attachInterrupt(digitalPinToInterrupt(PULSE_PIN), onPulse, FALLING);
 }
 
 void loop() {
